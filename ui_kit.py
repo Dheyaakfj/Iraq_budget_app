@@ -161,15 +161,42 @@ def style_chart(fig: go.Figure, height: int = 380, show_legend: bool = True,
     cartesian = not (kinds & _NON_CARTESIAN)
     unified = cartesian and not (kinds & _NO_UNIFIED)
     dense = bool(kinds & {"heatmap", "contour", "histogram2d"})
+    has_y2 = any(getattr(tr, "yaxis", None) == "y2" for tr in fig.data)
+
+    # الحفاظ على عنوان الرسم إن كان محدداً مسبقاً (وإلا "" لمنع كلمة undefined في Plotly)
+    existing_title = getattr(getattr(fig.layout, "title", None), "text", None) or ""
+    has_title = bool(existing_title.strip())
+    # إخفاء وسيلة الإيضاح تلقائياً إذا كانت هناك سلسلة واحدة بلا اسم (لمنع ظهور trace 0)
+    visible_traces = [tr for tr in fig.data if getattr(tr, "showlegend", None) is not False]
+    if show_legend and len(visible_traces) <= 1 and not getattr(visible_traces[0], "name", None) if visible_traces else False:
+        show_legend = False
+
+    top_margin = 76 if (has_title and show_legend) else (48 if (has_title or show_legend) else 20)
+    right_margin = 96 if has_y2 else 18
+    left_margin = 90 if dense else (66 if cartesian else 18)
+
+    title_cfg = (
+        dict(
+            text=existing_title,
+            x=0.99,
+            xanchor="right",
+            y=0.97,
+            yanchor="top",
+            font=dict(family=FONT_STACK, size=14.5, color=INK),
+        )
+        if has_title
+        else dict(text="")
+    )
 
     fig.update_layout(
+        template="plotly_white",
         height=height,
-        margin=dict(l=8, r=8, t=8, b=8),
+        margin=dict(l=left_margin, r=right_margin, t=top_margin, b=24),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         colorway=COLORWAY,
         font=dict(family=FONT_STACK, size=13, color=INK),
-        title=dict(text=""),   # None يجعل Plotly يرسم كلمة undefined مكان العنوان
+        title=title_cfg,
         hovermode="x unified" if unified else "closest",
         hoverlabel=dict(
             bgcolor="#FFFFFF",
@@ -180,14 +207,21 @@ def style_chart(fig: go.Figure, height: int = 380, show_legend: bool = True,
         legend=dict(
             orientation="h",
             yanchor="bottom",
-            y=1.0,
-            x=1.0,
-            xanchor="right",
+            y=1.01,
+            x=0.5,
+            xanchor="center",
             bgcolor="rgba(0,0,0,0)",
             font=dict(size=12, color=MUTED),
             itemclick="toggleothers",
         ),
     )
+    if dense:
+        fig.update_layout(
+            coloraxis_colorbar=dict(
+                tickfont=dict(size=12, color=MUTED),
+                title=dict(font=dict(size=12, color=INK)),
+            )
+        )
     if cartesian:
         fig.update_xaxes(
             showgrid=False,
@@ -199,19 +233,40 @@ def style_chart(fig: go.Figure, height: int = 380, show_legend: bool = True,
             ticklen=4,
             tickcolor=LINE,
             tickfont=dict(size=12, color=MUTED),
+            title_font=dict(size=12, color=MUTED),
+            automargin=True,
         )
-        fig.update_yaxes(
-            showgrid=not dense,
-            gridcolor="#EFF4F2",
-            gridwidth=1,
-            zeroline=not dense,
-            zerolinecolor="#D5E0DC",
-            zerolinewidth=1,
-            showline=False,
-            title=dict(text=y_title, font=dict(size=12, color=MUTED)),
-            tickfont=dict(size=12, color=MUTED),
-            ticksuffix="%" if percent else "",
+        existing_y_title = getattr(getattr(getattr(fig.layout, "yaxis", None), "title", None), "text", None)
+        final_y_title = y_title if y_title else (existing_y_title or "")
+        fig.update_layout(
+            yaxis=dict(
+                showgrid=not dense,
+                gridcolor="#EFF4F2",
+                gridwidth=1,
+                zeroline=not dense,
+                zerolinecolor="#D5E0DC",
+                zerolinewidth=1,
+                showline=False,
+                title=dict(text=final_y_title, font=dict(size=12, color=MUTED), standoff=28 if dense else 16),
+                tickfont=dict(size=12, color=MUTED),
+                ticksuffix="%" if percent else "",
+                automargin=True,
+            )
         )
+        if has_y2:
+            existing_y2_title = getattr(getattr(getattr(fig.layout, "yaxis2", None), "title", None), "text", None) or ""
+            fig.update_layout(
+                yaxis2=dict(
+                    overlaying="y",
+                    side="right",
+                    showgrid=False,
+                    zeroline=False,
+                    showline=False,
+                    title=dict(text=existing_y2_title, font=dict(size=12, color=MUTED), standoff=38),
+                    tickfont=dict(size=12, color=MUTED),
+                    automargin=True,
+                )
+            )
     return fig
 
 
@@ -278,22 +333,43 @@ html, body, .stApp, [data-testid="stAppViewContainer"],
   display: inline-block !important;
 }}
 
-.stApp {{ background: {CANVAS}; }}
+.stApp {{ background: {CANVAS}; color: {INK}; }}
+.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp [data-testid="stHeading"] * {{
+  color: {INK};
+}}
+.stApp [data-testid="stWidgetLabel"] p,
+.stApp [data-testid="stWidgetLabel"] label,
+.stApp [data-testid="stExpander"] summary p {{
+  color: {INK} !important;
+}}
+.stApp [data-testid="stCaptionContainer"] p {{
+  color: {MUTED} !important;
+}}
+/* إبقاء Plotly SVG في اتجاه LTR يمنع تداخل عناوين المحاور العمودية مع أرقامها في سياق RTL */
+.js-plotly-plot, .js-plotly-plot svg {{
+  direction: ltr !important;
+}}
 .block-container {{
   max-width: 1280px !important;
-  padding-top: 0 !important;
-  padding-bottom: 5rem !important;
+  padding-top: 0.5rem !important;
+  padding-bottom: 5.5rem !important;
 }}
-[data-testid="stHeader"] {{ background: rgba(0,0,0,0); }}
+[data-testid="stHeader"] {{
+  background: rgba(247, 250, 249, 0.92) !important;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-bottom: 1px solid rgba(228, 235, 232, 0.8);
+}}
 
 /* ── المشهد الافتتاحي ─────────────────────────────────────── */
-/* كامل العرض يعتمد على 50vw، وهو يشمل عرض الشريط الجانبي.
-   لذا نبلّط الحواف فقط حين يكون الشريط مطوياً، وإلا احتوينا المشهد بزوايا دائرية
-   منعاً لتمرير أفقي ولخروج المشهد أسفل الشريط. */
+/* الافتراضي محصور بأمان داخل الحاوية كي لا يُقصّ أبداً خلف الشريط الجانبي عند فتحه.
+   يمتدّ لكامل العرض فقط حين يكون الشريط الجانبي مطوياً صراحةً. */
 .hero {{
   position: relative;
-  margin-inline: calc(50% - 50vw);
-  padding: 92px max(28px, calc(50vw - 640px)) 76px;
+  margin-inline: 0;
+  margin-top: 10px;
+  padding: 64px 44px 52px;
+  border-radius: 22px;
   background:
     linear-gradient(105deg, {INK_900} 0%, {INK_800} 45%, {INK_700} 100%),
     var(--hero-image) center/cover no-repeat;
@@ -310,10 +386,13 @@ html, body, .stApp, [data-testid="stAppViewContainer"],
   background: radial-gradient(closest-side, {_alpha(PRIMARY_BRIGHT, .22)}, transparent 70%);
   pointer-events: none;
 }}
-.stApp:has(section[data-testid="stSidebar"][aria-expanded="true"]) .hero {{
-  margin-inline: 0;
-  padding: 72px 48px 60px;
-  border-radius: 22px;
+.stApp:has([data-testid="stExpandSidebarButton"]) .hero,
+.stApp:has([data-testid="stSidebarCollapsedControl"]) .hero,
+.stApp:has(section[data-testid="stSidebar"][aria-expanded="false"]) .hero {{
+  margin-inline: calc(50% - 50vw);
+  margin-top: 0;
+  padding: 84px max(28px, calc(50vw - 640px)) 68px;
+  border-radius: 0;
 }}
 section.stMain {{ overflow-x: clip; }}
 
@@ -507,10 +586,10 @@ div[data-testid="stVerticalBlockBorderWrapper"][style*="border"] {{
 .stTabs [role="tablist"] {{
   gap: 4px;
   border-bottom: 1px solid var(--line);
-  padding: 0;
-  margin-bottom: 8px;
+  padding: 4px 0 0;
+  margin-bottom: 14px;
   position: sticky;
-  top: 3.75rem;
+  top: 3.6rem;
   z-index: 40;
   background: {CANVAS};
 }}
@@ -531,6 +610,36 @@ div[data-testid="stVerticalBlockBorderWrapper"][style*="border"] {{
   color: var(--primary) !important;
   box-shadow: inset 0 -2px 0 var(--primary);
 }}
+/* التبويبات الفرعية الداخلية: غير مثبّتة كي لا تتصادم مع الشريط الرئيسي عند التمرير */
+.stTabs .stTabs [role="tablist"] {{
+  position: static !important;
+  top: auto !important;
+  z-index: auto !important;
+  background: transparent !important;
+  border-bottom: 1px solid var(--line);
+  gap: 8px;
+  padding: 6px 0 12px;
+  margin: 12px 0 16px;
+  flex-wrap: wrap;
+}}
+.stTabs .stTabs [role="tab"] {{
+  background: #EDF3F1 !important;
+  border-radius: 999px !important;
+  padding: 7px 15px !important;
+  min-height: 36px;
+  font-size: 13px;
+  color: #3B4F4A;
+  box-shadow: none !important;
+}}
+.stTabs .stTabs [role="tab"]:hover {{
+  background: #E1ECE8 !important;
+  color: var(--ink);
+}}
+.stTabs .stTabs [role="tab"][aria-selected="true"] {{
+  background: var(--primary) !important;
+  color: #FFFFFF !important;
+  box-shadow: 0 2px 6px rgba(14, 110, 92, 0.2) !important;
+}}
 .stTabs .react-aria-SelectionIndicator {{ display: none; }}
 [data-testid="stExpander"] summary {{ min-height: 44px; }}
 
@@ -539,16 +648,26 @@ section[data-testid="stSidebar"] {{
   direction: rtl;
   background: var(--surface);
   border-inline-start: 1px solid var(--line);
+  overflow-x: hidden !important;
+}}
+[data-testid="stSidebarContent"] {{
+  overflow-x: hidden !important;
 }}
 section[data-testid="stSidebar"] * {{ text-align: right; font-family: {FONT_STACK}; }}
 [data-testid="stIconMaterial"] {{ font-family: 'Material Symbols Rounded' !important; direction: ltr; }}
 /* أرقام الحدّين الأدنى والأعلى للمنزلقات: الافتراضي 60% شفافية يعطي تبايناً 3.98:1 */
 [data-testid="stSliderTickBar"], [data-testid="stSliderTickBar"] * {{ color: var(--muted) !important; }}
-/* في RTL يبقى الشريط المطوي عموداً بعرض 1px ويفيض محتواه ظاهراً فوق الصفحة (حرف تحت حرف).
-   نخفي المحتوى كلياً عند الطي؛ زر الفتح (stSidebarCollapsedControl) عنصر مستقل لا يتأثر. */
+/* في RTL + Streamlit الحديثة لا يحمل stSidebar سمة aria-expanded، فيبقى بعرض 1px عند الطي
+   ويفيض محتواه رأسياً فوق الصفحة (حرف تحت حرف). لذا نطابق الطي عبر aria-expanded أو وجود زر التوسيع. */
 section[data-testid="stSidebar"][aria-expanded="false"],
 section[data-testid="stSidebar"][aria-expanded="false"] > div,
-section[data-testid="stSidebar"][aria-expanded="false"] * {{
+section[data-testid="stSidebar"][aria-expanded="false"] *,
+.stApp:has([data-testid="stExpandSidebarButton"]) section[data-testid="stSidebar"],
+.stApp:has([data-testid="stExpandSidebarButton"]) section[data-testid="stSidebar"] > div,
+.stApp:has([data-testid="stExpandSidebarButton"]) section[data-testid="stSidebar"] *,
+.stApp:has([data-testid="stSidebarCollapsedControl"]) section[data-testid="stSidebar"],
+.stApp:has([data-testid="stSidebarCollapsedControl"]) section[data-testid="stSidebar"] > div,
+.stApp:has([data-testid="stSidebarCollapsedControl"]) section[data-testid="stSidebar"] * {{
   display: none !important;
   visibility: hidden !important;
   width: 0 !important;
@@ -577,25 +696,60 @@ section[data-testid="stSidebar"][aria-expanded="false"] * {{
 
 /* ── تجاوب ────────────────────────────────────────────────── */
 @media (max-width: 860px) {{
-  .hero {{ padding: 44px 20px 32px; }}
-  .hero-eyebrow {{ margin-bottom: 16px; }}
-  .stMarkdown .hero .hero-subtitle {{ font-size: 15px; line-height: 1.8; margin-top: 12px; }}
+  .block-container {{
+    padding-bottom: 6.5rem !important;
+  }}
+  .hero,
+  .stApp:has([data-testid="stExpandSidebarButton"]) .hero,
+  .stApp:has([data-testid="stSidebarCollapsedControl"]) .hero,
+  .stApp:has(section[data-testid="stSidebar"][aria-expanded="false"]) .hero {{
+    margin-inline: -1rem;
+    margin-top: 0;
+    padding: 44px 18px 30px;
+    border-radius: 0;
+  }}
+  .hero-eyebrow {{ margin-bottom: 14px; }}
+  .stMarkdown .hero .hero-subtitle {{ font-size: 14.5px; line-height: 1.8; margin-top: 12px; }}
   .hero-chips {{
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 16px 20px;
-    margin-top: 24px;
-    padding-top: 18px;
+    gap: 14px 16px;
+    margin-top: 22px;
+    padding-top: 16px;
   }}
   .hero-chip:last-child {{ grid-column: 1 / -1; }}
-  .hero-chip-value {{ font-size: 18px; }}
-  .section-head {{ margin: 44px 0 18px; }}
+  .hero-chip-value {{ font-size: 17px; }}
+  .section-head {{ margin: 36px 0 16px; }}
   .stat-strip {{ grid-template-columns: repeat(2, 1fr); }}
-  .card {{ padding: 18px 16px; }}
+  .stat {{ padding: 18px 14px 16px; }}
+  .stat-value {{ font-size: 24px; }}
+  .card {{ padding: 16px 14px; }}
   /* شريط أدوات Plotly (كاميرا/تكبير) يغطي أرقام الرسم على الشاشات الصغيرة ولا فائدة منه باللمس */
   .js-plotly-plot .modebar-container {{ display: none !important; }}
-  .stTabs [role="tablist"] {{ overflow-x: auto; flex-wrap: nowrap; }}
-  .stTabs [role="tab"] {{ padding: 12px 14px !important; white-space: nowrap; }}
+  .stTabs [role="tablist"] {{
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    gap: 2px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }}
+  .stTabs [role="tablist"]::-webkit-scrollbar {{ display: none; }}
+  .stTabs [role="tab"] {{
+    padding: 10px 10px !important;
+    font-size: 13px;
+    white-space: nowrap;
+  }}
+  .stTabs .stTabs [role="tablist"] {{
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 6px;
+    padding: 4px 0 10px;
+  }}
+  .stTabs .stTabs [role="tab"] {{
+    padding: 7px 12px !important;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }}
   [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {{
     flex: 1 1 100% !important;
     min-width: 100% !important;

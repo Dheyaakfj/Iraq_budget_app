@@ -8,6 +8,7 @@
 import io
 from html import escape
 from datetime import datetime, timezone
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from cbi_data import load_data, latest_preset, data_signature, LATEST_SCENARIO
 from input_provenance import describe_input, format_value, audit_row, INPUT_UNITS, official_inputs, same_value
@@ -38,6 +39,8 @@ from scenario_engine_ar import (
     محاكاة_مونت_كارلو,
     جلب_اسعار_النفط_الحية,
     توليد_توصيات_السياسات,
+    تحليل_هيكل_الانفاق,
+    تحليل_تمويل_العجز_والدين,
 )
 
 # ----------------------------------------------------------------------
@@ -78,12 +81,25 @@ def fmt_trln(x):
     return f"{x/1000.0:,.1f} ترليون"
 
 
-def fmt_trln_html(x):
-    """تنسيق مليار دينار إلى ترليون مع الحفاظ على اتجاه الإشارة السالبة في HTML."""
+def fmt_trln_html(x, signed=False):
+    """تنسيق مليار دينار إلى ترليون مع الحفاظ على اتجاه الإشارة في HTML."""
     val = x / 1000.0
+    if signed:
+        sign = "+" if val > 0 else ("-" if val < 0 else "")
+        return f'<span dir="ltr">{sign}{abs(val):,.1f}</span> ترليون'
     if val < 0:
         return f'<span dir="ltr">-{abs(val):,.1f}</span> ترليون'
-    return f"{val:,.1f} ترليون"
+    return f'<span dir="ltr">{val:,.1f}</span> ترليون'
+
+
+def fmt_val_html(val, fmt=",.1f", suffix="", prefix=""):
+    """عزل الأرقام والإشارات داخل عنصر LTR لمنع انقلابها في سياق RTL."""
+    return f'<span dir="ltr">{prefix}{val:{fmt}}{suffix}</span>'
+
+
+def ltr_iso(text):
+    """عزل التواريخ والرموز اللاتينية داخل نص عادي (Unicode LRI/PDI)."""
+    return f"\u2066{text}\u2069"
 
 
 def style_fig(fig, height=360, show_legend=True, y_title=""):
@@ -154,16 +170,80 @@ def عرض_مصدر_المدخل(field, label, value):
 
 
 # ----------------------------------------------------------------------
+# قراءة معاملات الرابط المشترك (URL Query Params) لتهيئة السيناريو
+# ----------------------------------------------------------------------
+_qp = st.query_params
+
+
+def _qp_float(name, fallback, min_val=None, max_val=None):
+    raw = _qp.get(name)
+    if raw is None or raw == "":
+        return float(fallback)
+    try:
+        val = float(raw)
+        if min_val is not None:
+            val = max(min_val, val)
+        if max_val is not None:
+            val = min(max_val, val)
+        return val
+    except (TypeError, ValueError):
+        return float(fallback)
+
+
+def _qp_bool(name, fallback):
+    raw = _qp.get(name)
+    if raw is None or raw == "":
+        return bool(fallback)
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _qp_oil_list(name, fallback):
+    raw = _qp.get(name)
+    if not raw:
+        return list(fallback)
+    vals = []
+    for part in str(raw).split(","):
+        try:
+            v = float(part.strip())
+            if 10 <= v <= 250:
+                vals.append(int(v) if v.is_integer() else v)
+        except ValueError:
+            continue
+    return sorted(set(vals)) if vals else list(fallback)
+
+
+def _build_share_params(preset_name, params: مدخلات):
+    out = {
+        "preset": preset_name,
+        "oil": ",".join(f"{v:g}" for v in sorted(params.اسعار_النفط)),
+        "fx": f"{params.سعر_الصرف_الرسمي:g}",
+        "pfx": f"{params.سعر_الصرف_الموازي:g}",
+        "exp": f"{params.اجمالي_النفقات_مليار:g}",
+        "curr": f"{params.النفقات_الجارية_مليار:g}",
+        "wages": f"{params.فاتورة_الرواتب_مليار:g}",
+        "non_oil": f"{params.ايرادات_غير_نفطية_مليار:g}",
+        "cbi_share": f"{params.نسبة_تمويل_المركزي:g}",
+        "use_tot": "1" if params.استخدام_الاجمالي else "0",
+        "use_meas": "1" if params.صادرات_مقاسة_مليون_برميل_يوم is not None else "0",
+    }
+    if params.صادرات_مقاسة_مليون_برميل_يوم is not None:
+        out["exports"] = f"{params.صادرات_مقاسة_مليون_برميل_يوم:g}"
+    return out
+
+
+# ----------------------------------------------------------------------
 # الشريط الجانبي — المدخلات والسيناريوهات الجاهزة
 # ----------------------------------------------------------------------
 with st.sidebar:
     st.header("⚙️ المدخلات والسيناريوهات")
 
     قائمة_السيناريوهات = list(السيناريوهات_المتاحة.keys()) + ["⚙️ مخصّص (تعديل حر)"]
+    _qp_preset = _qp.get("preset")
+    _default_preset_idx = قائمة_السيناريوهات.index(_qp_preset) if _qp_preset in قائمة_السيناريوهات else 0
     سيناريو_مختار = st.selectbox(
         "🎯 السيناريو الجاهز (Presets)",
         قائمة_السيناريوهات,
-        index=0,
+        index=_default_preset_idx,
         help="اختر سيناريو قياسي جاهز لضبط جميع الافتراضات تلقائياً بنقرة واحدة.",
     )
 
@@ -172,6 +252,9 @@ with st.sidebar:
         st.info(f"💡 **نبذة:** {d['وصف']}")
     else:
         d = السيناريوهات_المسبقة["الوضع الراهن 2025 (الإنفاق الفعلي - البنك المركزي)"]
+
+    # تطبيق تجاوزات الرابط المشترك فقط إذا تطابق السيناريو المختار مع الرابط
+    _use_qp = (_qp_preset is None and bool(_qp)) or (_qp_preset == سيناريو_مختار)
 
     # Each preset gets its own defaults, including on Streamlit versions where
     # changing a widget default does not reset the previous session value.
@@ -184,10 +267,11 @@ with st.sidebar:
     st.caption("رسمي: قيمة من النشرة مع فترتها ومصدرها. افتراض: اختيار للنموذج. تعديل القيمة الرسمية يجعلها معدّلة يدويًا.")
 
     with st.expander("🛢️ النفط والإنتاج والتكاليف", expanded=True):
+        _default_oil = _qp_oil_list("oil", d.get("اسعار_النفط", [50, 60, 70, 80, 90, 110])) if _use_qp else d.get("اسعار_النفط", [50, 60, 70, 80, 90, 110])
         اسعار = st.multiselect(
             "أسعار النفط (دولار/برميل)",
-            sorted(set([35, 40, 45, 50, 55, 60, 62, 65, 67, 70, 72, 75, 80, 85, 90, 95, 100, 110, 120, 125] + d.get("اسعار_النفط", []))),
-            default=d.get("اسعار_النفط", [50, 60, 70, 80, 90, 110]),
+            sorted(set([35, 40, 45, 50, 55, 60, 62, 65, 67, 70, 72, 75, 80, 85, 90, 95, 100, 110, 120, 125] + d.get("اسعار_النفط", []) + _default_oil)),
+            default=_default_oil,
             key=f"{widget_scope}:اسعار",
         )
         if not اسعار:
@@ -196,18 +280,20 @@ with st.sidebar:
         عرض_مصدر_المدخل("اسعار_النفط", "أسعار النفط (دولار/برميل)", اسعار)
         _صادرات_مرجعية = REPORTED_INPUTS["صادرات_مقاسة_مليون_برميل_يوم"]
         _مقاسة_السيناريو = d.get("صادرات_مقاسة_مليون_برميل_يوم")
+        _default_use_meas = _qp_bool("use_meas", _مقاسة_السيناريو is not None) if _use_qp else (_مقاسة_السيناريو is not None)
         استخدم_مقاسة = st.toggle(
             "استخدام الصادرات المقاسة بدل (الإنتاج − الاستهلاك)",
-            value=_مقاسة_السيناريو is not None,
+            value=_default_use_meas,
             help="الإيرادات النفطية تُحسب على الصادرات الفعلية المعلنة. الإنتاج والاستهلاك يُهملان حين يُفعَّل.",
             key=f"{widget_scope}:استخدم_مقاسة",
         )
         صادرات_مقاسة = None
         if استخدم_مقاسة:
+            _base_meas = float(_مقاسة_السيناريو if _مقاسة_السيناريو is not None else _صادرات_مرجعية["value"])
             صادرات_مقاسة = st.number_input(
                 "الصادرات المقاسة (مليون برميل/يوم)",
                 min_value=0.0,
-                value=float(_مقاسة_السيناريو if _مقاسة_السيناريو is not None else _صادرات_مرجعية["value"]),
+                value=_qp_float("exports", _base_meas, min_val=0.0) if _use_qp else _base_meas,
                 step=0.05,
                 help="صافي ما يُصدَّر فعلياً، وهو صافٍ أصلاً من استهلاك المصافي المحلية.",
                 key=f"{widget_scope}:صادرات_مقاسة",
@@ -259,9 +345,11 @@ with st.sidebar:
         عرض_مصدر_المدخل("كلفة_انتاج_البرميل_دولار", "كلف جولات التراخيص والاستخراج (دولار/برميل)", كلفة_برميل)
 
     with st.expander("💱 سعر الصرف", expanded=True):
-        رسمي = st.number_input("السعر الرسمي الحالي (دينار/دولار)", value=float(d.get("سعر_الصرف_الرسمي", 1300.0)), step=10.0, key=f"{widget_scope}:رسمي")
+        _def_fx = float(d.get("سعر_الصرف_الرسمي", 1300.0))
+        _def_pfx = float(d.get("سعر_الصرف_الموازي", 1500.0))
+        رسمي = st.number_input("السعر الرسمي الحالي (دينار/دولار)", value=_qp_float("fx", _def_fx, min_val=100.0) if _use_qp else _def_fx, step=10.0, key=f"{widget_scope}:رسمي")
         عرض_مصدر_المدخل("سعر_الصرف_الرسمي", "السعر الرسمي الحالي (دينار/دولار)", رسمي)
-        موازي = st.number_input("السعر الموازي في السوق (دينار/دولار)", value=float(d.get("سعر_الصرف_الموازي", 1500.0)), step=10.0, key=f"{widget_scope}:موازي")
+        موازي = st.number_input("السعر الموازي في السوق (دينار/دولار)", value=_qp_float("pfx", _def_pfx, min_val=100.0) if _use_qp else _def_pfx, step=10.0, key=f"{widget_scope}:موازي")
         عرض_مصدر_المدخل("سعر_الصرف_الموازي", "السعر الموازي في السوق (دينار/دولار)", موازي)
         اسعار_صرف = st.multiselect(
             "سيناريوهات سعر الصرف (للتخفيض)",
@@ -275,21 +363,26 @@ with st.sidebar:
         عرض_مصدر_المدخل("اسعار_الصرف_سيناريو", "سيناريوهات سعر الصرف (للتخفيض)", اسعار_صرف)
 
     with st.expander("💰 المالية العامة (مليار دينار)", expanded=False):
-        غير_نفطي = st.number_input("الإيرادات غير النفطية", value=float(d.get("ايرادات_غير_نفطية_مليار", 12000.0)), step=500.0, key=f"{widget_scope}:غير_نفطي")
+        _def_non_oil = float(d.get("ايرادات_غير_نفطية_مليار", 12000.0))
+        _def_exp = float(d.get("اجمالي_النفقات_مليار", 141228.0))
+        _def_curr = float(d.get("النفقات_الجارية_مليار", 119164.0))
+        _def_wages = float(d.get("فاتورة_الرواتب_مليار", 68000.0))
+        _def_use_tot = d.get("استخدام_الاجمالي", True)
+        غير_نفطي = st.number_input("الإيرادات غير النفطية", value=_qp_float("non_oil", _def_non_oil, min_val=0.0) if _use_qp else _def_non_oil, step=500.0, key=f"{widget_scope}:غير_نفطي")
         عرض_مصدر_المدخل("ايرادات_غير_نفطية_مليار", "الإيرادات غير النفطية", غير_نفطي)
-        اجمالي = st.number_input("إجمالي النفقات", value=float(d.get("اجمالي_النفقات_مليار", 141228.0)), step=1000.0, key=f"{widget_scope}:اجمالي")
+        اجمالي = st.number_input("إجمالي النفقات", value=_qp_float("exp", _def_exp, min_val=0.0) if _use_qp else _def_exp, step=1000.0, key=f"{widget_scope}:اجمالي")
         عرض_مصدر_المدخل("اجمالي_النفقات_مليار", "إجمالي النفقات", اجمالي)
-        جاري = st.number_input("النفقات الجارية", value=float(d.get("النفقات_الجارية_مليار", 119164.0)), step=1000.0, key=f"{widget_scope}:جاري")
+        جاري = st.number_input("النفقات الجارية", value=_qp_float("curr", _def_curr, min_val=0.0) if _use_qp else _def_curr, step=1000.0, key=f"{widget_scope}:جاري")
         عرض_مصدر_المدخل("النفقات_الجارية_مليار", "النفقات الجارية", جاري)
         رواتب = st.number_input(
             "فاتورة الرواتب والتقاعد والرعاية",
-            value=float(d.get("فاتورة_الرواتب_مليار", 68000.0)),
+            value=_qp_float("wages", _def_wages, min_val=0.0) if _use_qp else _def_wages,
             step=1000.0,
             help="الكتلة المالية غير المرنة المخصصة لتعويضات الموظفين والتقاعد وشبكة الحماية الاجتماعية",
             key=f"{widget_scope}:رواتب",
         )
         عرض_مصدر_المدخل("فاتورة_الرواتب_مليار", "فاتورة الرواتب والتقاعد والرعاية", رواتب)
-        استخدم_الاجمالي = st.toggle("استخدام الإجمالي بدل الجاري", value=d.get("استخدام_الاجمالي", True), key=f"{widget_scope}:استخدم_الاجمالي")
+        استخدم_الاجمالي = st.toggle("استخدام الإجمالي بدل الجاري", value=_qp_bool("use_tot", _def_use_tot) if _use_qp else _def_use_tot, key=f"{widget_scope}:استخدم_الاجمالي")
         عرض_مصدر_المدخل("استخدام_الاجمالي", "استخدام الإجمالي بدل الجاري", استخدم_الاجمالي)
 
     with st.expander("🏦 النقد والاحتياطي (مليار دينار)", expanded=False):
@@ -297,7 +390,8 @@ with st.sidebar:
         عرض_مصدر_المدخل("الاحتياطيات_الاجنبية_مليار", "الاحتياطيات الأجنبية", احتياطي)
         نقد = st.number_input("النقد القاعدي M0", value=float(d.get("النقد_القاعدي_مليار", 132081.0)), step=1000.0, key=f"{widget_scope}:نقد")
         عرض_مصدر_المدخل("النقد_القاعدي_مليار", "النقد القاعدي M0", نقد)
-        نسبة_المركزي = st.slider("نسبة تمويل المركزي للعجز", 0.0, 1.0, float(d.get("نسبة_تمويل_المركزي", 0.3)), 0.05, key=f"{widget_scope}:نسبة_المركزي")
+        _def_cbi = float(d.get("نسبة_تمويل_المركزي", 0.3))
+        نسبة_المركزي = st.slider("نسبة تمويل المركزي للعجز", 0.0, 1.0, _qp_float("cbi_share", _def_cbi, min_val=0.0, max_val=1.0) if _use_qp else _def_cbi, 0.05, key=f"{widget_scope}:نسبة_المركزي")
         عرض_مصدر_المدخل("نسبة_تمويل_المركزي", "نسبة تمويل المركزي للعجز", نسبة_المركزي)
         نسبة_فائض = st.slider("نسبة الفائض تذهب للاحتياطي", 0.0, 1.0, float(d.get("نسبة_الفائض_للاحتياطي", 0.5)), 0.05, key=f"{widget_scope}:نسبة_فائض")
         عرض_مصدر_المدخل("نسبة_الفائض_للاحتياطي", "نسبة الفائض تذهب للاحتياطي", نسبة_فائض)
@@ -336,6 +430,23 @@ p = مدخلات(
     كلفة_انتاج_البرميل_دولار=float(كلفة_برميل),
     اسم_السيناريو=سيناريو_مختار,
 )
+
+with st.sidebar:
+    with st.expander("🔗 مشاركة هذا السيناريو", expanded=False):
+        st.caption("احفظ الافتراضات الحالية في رابط المتصفح لنسخه ومشاركته مع الباحثين أو صناع القرار.")
+        share_params = _build_share_params(سيناريو_مختار, p)
+        col_sh1, col_sh2 = st.columns(2)
+        with col_sh1:
+            if st.button("🔗 تحديث الرابط", use_container_width=True, key="sidebar_sync_url"):
+                st.query_params.clear()
+                for _k, _v in share_params.items():
+                    st.query_params[_k] = _v
+                st.success("تم تحديث رابط المتصفح؛ يمكنك نسخه الآن.")
+        with col_sh2:
+            if st.button("↺ مسح الرابط", use_container_width=True, key="sidebar_clear_url"):
+                st.query_params.clear()
+                st.rerun()
+        st.code(f"?{urlencode(share_params)}", language=None)
 
 # ----------------------------------------------------------------------
 # رأس التطبيق وشبكة المؤشرات الرئيسية التنفيذية
@@ -380,7 +491,11 @@ def عرض_حداثة_البيانات():
         st.caption("بيانات مرجعية محلية؛ لم يُعتمد تحديث آلي بعد.")
         return
     periods = snapshot["periods"]
-    st.caption(f"البنك المركزي · المؤشرات النقدية: {periods['monetary']} · الموازنة التراكمية حتى: {periods['fiscal']} · آخر سنة إنفاق مكتملة: {periods['annual_budget']}")
+    st.caption(
+        f"البنك المركزي · المؤشرات النقدية: {ltr_iso(periods['monetary'])} · "
+        f"الموازنة التراكمية حتى: {ltr_iso(periods['fiscal'])} · "
+        f"آخر سنة إنفاق مكتملة: {ltr_iso(periods['annual_budget'])}"
+    )
     if status.get("status") == "failed":
         st.warning("تعذّر آخر تحديث من البنك المركزي. المعروض هو آخر بيانات اجتازت التحقق.")
     elif status.get("last_success_at"):
@@ -389,7 +504,7 @@ def عرض_حداثة_البيانات():
             st.warning("مضى أكثر من 18 ساعة على آخر تحقق ناجح من المصدر؛ قد يكون التحديث المجدول متأخرًا.")
     with st.expander("المصدر وتواريخ التحديث"):
         def توقيت(value):
-            return datetime.fromisoformat(value).astimezone(ZoneInfo("Asia/Baghdad")).strftime("%Y-%m-%d %H:%M") if value else "غير متاح"
+            return ltr_iso(datetime.fromisoformat(value).astimezone(ZoneInfo("Asia/Baghdad")).strftime("%Y-%m-%d %H:%M")) if value else "غير متاح"
         st.write(f"آخر فحص: {توقيت(status.get('last_checked_at'))} — توقيت بغداد")
         st.write(f"آخر فحص ناجح: {توقيت(status.get('last_success_at'))}")
         st.write(f"آخر نسخة بيانات معتمدة: {توقيت(snapshot['source']['updated_at'])}")
@@ -468,12 +583,12 @@ ui.stat_strip([
     },
     {
         "value": f"{p.الاحتياطيات_الاجنبية_مليار / 1000:,.1f}",
-        "period": f"غطاء M0: {m0_cover:,.0f}%",
+        "period": f"غطاء {ltr_iso('M0')} الأساسي: {ltr_iso(f'{m0_cover:,.0f}%')}",
         "label": "الاحتياطيات الأجنبية (ترليون دينار)",
     },
     {
         "value": f"{الفجوة_صرف:,.0f}",
-        "period": f"فارق {نسبة_فجوة_صرف:,.1f}% فوق الرسمي",
+        "period": f"فارق {ltr_iso(f'{نسبة_فجوة_صرف:,.1f}%')} فوق الرسمي",
         "label": "فجوة سعر الصرف (دينار)",
     },
 ])
@@ -520,10 +635,11 @@ with tab_overview:
         fig_gauge = go.Figure(go.Indicator(
             mode="gauge+number",
             value=stab["الدرجة"],
-            domain={'x': [0, 1], 'y': [0, 1]},
-            title={'text': f"مؤشر الاستقرار المالي (عند سعر {سعر_متوسط} دولار)", 'font': {'size': 17, 'family': 'IBM Plex Sans Arabic'}},
+            domain={'x': [0.04, 0.96], 'y': [0.0, 0.88]},
+            title={'text': f"مؤشر الاستقرار المالي (عند {سعر_متوسط:g} دولار)", 'font': {'size': 15, 'family': 'IBM Plex Sans Arabic', 'color': INK}},
+            number={'font': {'color': INK}},
             gauge={
-                'axis': {'range': [0, 100], 'tickwidth': 1, 'tickcolor': INK},
+                'axis': {'range': [0, 100], 'tickwidth': 1, 'tickcolor': INK, 'tickfont': {'size': 11, 'color': MUTED}},
                 'bar': {'color': stab["اللون"], 'thickness': 0.3},
                 'bgcolor': "white",
                 'borderwidth': 2,
@@ -540,20 +656,24 @@ with tab_overview:
                 },
             },
         ))
-        fig_gauge.update_layout(height=280, margin=dict(l=15, r=15, t=50, b=15),
-                                font=dict(family="IBM Plex Sans Arabic, sans-serif"))
-        st.plotly_chart(fig_gauge, width='stretch')
+        fig_gauge.update_layout(
+            height=290,
+            margin=dict(l=36, r=36, t=54, b=16),
+            paper_bgcolor="rgba(0,0,0,0)",
+            font=dict(family="IBM Plex Sans Arabic, sans-serif"),
+        )
+        st.plotly_chart(fig_gauge, width='stretch', theme=None)
 
         st.markdown(
             f"""
             <div style="background:{'#e8f5e9' if stab['الدرجة']>=70 else ('#fff8e1' if stab['الدرجة']>=45 else '#ffebee')};
                         border-right: 4px solid {stab['اللون']}; padding: 12px 14px; border-radius: 8px; font-size: 13px; color: {INK};">
-                <strong>{stab['الحالة']}</strong> ({stab['الدرجة']}/100)<br>
+                <strong>{stab['الحالة']}</strong> <span dir="ltr">({stab['الدرجة']}/100)</span><br>
                 <span>{stab['الشرح']}</span>
                 <hr style="margin: 8px 0; border: none; border-top: 1px solid rgba(0,0,0,0.08);">
-                <div style="display:flex; justify-content:space-between; font-size:12px;">
-                    <span>🛡️ تغطية النقد M0: <strong>{stab['نسبة تغطية M0 %']}%</strong></span>
-                    <span>📦 كفاية الاستيراد: <strong>{stab['أشهر تغطية الاستيراد']} شهر</strong></span>
+                <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:12px;">
+                    <span>🛡️ غطاء <bdi dir="ltr">M0</bdi> بعد العجز/الفائض: <strong dir="ltr">{stab['نسبة تغطية M0 %']}%</strong></span>
+                    <span>📦 كفاية الاستيراد: <strong><span dir="ltr">{stab['أشهر تغطية الاستيراد']}</span> شهر</strong></span>
                 </div>
             </div>
             """,
@@ -561,12 +681,20 @@ with tab_overview:
         )
 
     with col_sankey:
+        st.markdown(
+            f'<div style="font-size:14.5px; font-weight:600; color:{INK}; margin:4px 0 8px;">'
+            f'مخطط تدفق أموال النفط والموازنة '
+            f'<span style="font-weight:400; color:{MUTED}; font-size:13px;">(ترليون دينار عند سعر {سعر_متوسط:g} دولار)</span>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
         sankey_data = توليد_بيانات_سانكي(سعر_متوسط, p)
         fig_sankey = go.Figure(data=[go.Sankey(
+            arrangement="snap",
             node=dict(
-                pad=15,
-                thickness=18,
-                line=dict(color="black", width=0.5),
+                pad=18,
+                thickness=16,
+                line=dict(color="rgba(22,48,43,0.25)", width=0.5),
                 label=sankey_data["labels"],
                 color=[PRIMARY, "#2E86AB", PRIMARY, DANGER, INK, ACCENT, MUTED, "#2E86AB", PRIMARY, DANGER],
             ),
@@ -578,60 +706,231 @@ with tab_overview:
             ),
         )])
         fig_sankey.update_layout(
-            title_text=f"مخطط تدفق أموال النفط والموازنة (ترليون دينار عند سعر {سعر_متوسط} دولار)",
-            height=370,
-            margin=dict(l=10, r=10, t=40, b=10),
-            font=dict(family="IBM Plex Sans Arabic, sans-serif", size=11),
+            height=360,
+            margin=dict(l=16, r=16, t=12, b=16),
+            paper_bgcolor="rgba(0,0,0,0)",
+            font=dict(family="IBM Plex Sans Arabic, sans-serif", size=11.5, color=INK),
         )
-        st.plotly_chart(fig_sankey, width='stretch')
+        st.plotly_chart(fig_sankey, width='stretch', theme=None)
 
     st.write("")
     st.subheader("📈 تحليلات الموازنة حسب مسار أسعار النفط")
 
     df_oil = جدول_حسب_سعر_النفط(p, p.سعر_الصرف_الرسمي)
+    oil_cats = [f"{v:g}$" for v in df_oil["سعر النفط (دولار)"]]
     cc1, cc2 = st.columns(2)
 
     with cc1:
         fig = go.Figure()
         fig.add_trace(go.Bar(
-            x=df_oil["سعر النفط (دولار)"],
+            x=oil_cats,
             y=df_oil["الرصيد (مليار دينار)"] / 1000.0,
             marker_color=[PRIMARY if v >= 0 else DANGER for v in df_oil["الرصيد (مليار دينار)"]],
-            name="الرصيد",
+            name="الرصيد المالي",
         ))
         fig.add_hline(y=0, line_dash="dash", line_color=MUTED)
-        fig.update_layout(title=f"الرصيد حسب سعر النفط (عند صرف {p.سعر_الصرف_الرسمي})",
+        fig.update_layout(title=f"الرصيد المالي حسب سعر النفط (صرف {p.سعر_الصرف_الرسمي:,.0f} د/$)",
                           xaxis_title="سعر النفط (دولار/برميل)", yaxis_title="ترليون دينار")
-        st.plotly_chart(style_fig(fig), width='stretch')
+        fig.update_xaxes(type="category")
+        st.plotly_chart(style_fig(fig, show_legend=False), width='stretch')
 
     with cc2:
         fig = go.Figure()
         fig.add_trace(go.Scatter(
-            x=df_oil["سعر النفط (دولار)"], y=df_oil["إجمالي الإيرادات (مليار دينار)"] / 1000.0,
+            x=oil_cats, y=df_oil["إجمالي الإيرادات (مليار دينار)"] / 1000.0,
             mode="lines+markers", name="إجمالي الإيرادات", line=dict(color=PRIMARY, width=3)))
         fig.add_trace(go.Scatter(
-            x=df_oil["سعر النفط (دولار)"], y=df_oil["النفقات (مليار دينار)"] / 1000.0,
+            x=oil_cats, y=df_oil["النفقات (مليار دينار)"] / 1000.0,
             mode="lines+markers", name="النفقات الإجمالية", line=dict(color=DANGER, width=3, dash="dot")))
         fig.add_trace(go.Scatter(
-            x=df_oil["سعر النفط (دولار)"], y=[p.فاتورة_الرواتب_مليار / 1000.0] * len(df_oil),
+            x=oil_cats, y=[p.فاتورة_الرواتب_مليار / 1000.0] * len(df_oil),
             mode="lines", name="فاتورة الرواتب والتقاعد", line=dict(color=ACCENT, width=2.5, dash="dash")))
         fig.update_layout(title="الإيرادات مقابل النفقات وفاتورة الرواتب",
                           xaxis_title="سعر النفط (دولار/برميل)", yaxis_title="ترليون دينار")
+        fig.update_xaxes(type="category")
         st.plotly_chart(style_fig(fig), width='stretch')
 
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=df_oil["سعر النفط (دولار)"],
+    fig.add_trace(go.Scatter(x=oil_cats,
                              y=df_oil["الاحتياطي بعد (مليار دينار)"] / 1000.0,
-                             mode="lines+markers", name="الاحتياطي بعد", line=dict(color=PRIMARY, width=3)))
-    fig.add_trace(go.Scatter(x=df_oil["سعر النفط (دولار)"],
+                             mode="lines+markers", name="الاحتياطي بعد العجز/الفائض", line=dict(color=PRIMARY, width=3)))
+    fig.add_trace(go.Scatter(x=oil_cats,
                              y=df_oil["النقد القاعدي (مليار دينار)"] / 1000.0,
-                             mode="lines", name="النقد القاعدي", line=dict(color=ACCENT, width=2, dash="dash")))
-    fig.add_trace(go.Bar(x=df_oil["سعر النفط (دولار)"],
+                             mode="lines", name="النقد القاعدي (M0)", line=dict(color=ACCENT, width=2, dash="dash")))
+    fig.add_trace(go.Bar(x=oil_cats,
                          y=df_oil["الفجوة النقدية (مليار دينار)"] / 1000.0,
                          name="الفجوة النقدية", marker_color="rgba(46,134,171,0.45)"))
     fig.update_layout(title="الاحتياطي والقاعدة النقدية والفجوة النقدية",
                       xaxis_title="سعر النفط (دولار/برميل)", yaxis_title="ترليون دينار")
+    fig.update_xaxes(type="category")
     st.plotly_chart(style_fig(fig, height=420), width='stretch')
+
+    # 3. بنية الإنفاق (التشغيلي vs الاستثماري) وتمويل العجز / الدين الداخلي
+    st.write("")
+    st.subheader("🏗️ بنية الإنفاق وتمويل العجز ومسار الدين الداخلي")
+    هيكل = تحليل_هيكل_الانفاق(p, سعر_متوسط)
+    col_str, col_debt = st.columns([1, 1.15])
+
+    with col_str:
+        st.markdown(
+            f'<div style="font-size:14.5px; font-weight:600; color:{INK}; margin:4px 0 8px;">'
+            f'توزيع الإنفاق العام (التشغيلي مقابل الاستثماري)</div>',
+            unsafe_allow_html=True,
+        )
+        fig_comp_bar = go.Figure()
+        fig_comp_bar.add_trace(go.Bar(
+            y=["هيكل الإنفاق"],
+            x=[هيكل["حصة الرواتب %"]],
+            name=f"الرواتب والتقاعد ({هيكل['حصة الرواتب %']:.1f}%)",
+            orientation="h",
+            marker_color=ACCENT,
+            text=[f"{هيكل['حصة الرواتب %']:.1f}%"],
+            textposition="inside",
+        ))
+        fig_comp_bar.add_trace(go.Bar(
+            y=["هيكل الإنفاق"],
+            x=[هيكل["حصة التشغيلي الآخر %"]],
+            name=f"تشغيلي آخر ({هيكل['حصة التشغيلي الآخر %']:.1f}%)",
+            orientation="h",
+            marker_color="#6E827D",
+            text=[f"{هيكل['حصة التشغيلي الآخر %']:.1f}%"],
+            textposition="inside",
+        ))
+        fig_comp_bar.add_trace(go.Bar(
+            y=["هيكل الإنفاق"],
+            x=[هيكل["حصة الاستثماري %"]],
+            name=f"استثماري ({هيكل['حصة الاستثماري %']:.1f}%)",
+            orientation="h",
+            marker_color=PRIMARY,
+            text=[f"{هيكل['حصة الاستثماري %']:.1f}%" if هيكل["حصة الاستثماري %"] >= 4 else ""],
+            textposition="inside",
+        ))
+        fig_comp_bar.update_layout(
+            barmode="stack",
+            xaxis=dict(range=[0, 100], ticksuffix="%", showgrid=False),
+            yaxis=dict(showticklabels=False),
+        )
+        st.plotly_chart(style_fig(fig_comp_bar, height=170), width='stretch', theme=None)
+
+        st_k1, st_k2 = st.columns(2)
+        with st_k1:
+            st.markdown(
+                kpi_card(
+                    "حصة الإنفاق الاستثماري",
+                    fmt_val_html(هيكل["حصة الاستثماري %"], ",.1f", suffix="%"),
+                    f'{fmt_trln_html(هيكل["الإنفاق الاستثماري (مليار دينار)"])} من أصل {fmt_trln_html(هيكل["إجمالي الإنفاق (مليار دينار)"])}',
+                    "pos" if هيكل["حصة الاستثماري %"] >= 15 else "neg",
+                ),
+                unsafe_allow_html=True,
+            )
+        with st_k2:
+            st.markdown(
+                kpi_card(
+                    "مؤشر الجمود المالي (الرواتب ÷ الإيرادات)",
+                    fmt_val_html(هيكل["مؤشر الجمود المالي %"], ",.1f", suffix="%"),
+                    f'غير النفطي يغطي {fmt_val_html(هيكل["تغطية غير النفطي للرواتب %"], ",.1f", suffix="%")} من الرواتب',
+                    "pos" if هيكل["مؤشر الجمود المالي %"] <= 55 else "neg",
+                ),
+                unsafe_allow_html=True,
+            )
+
+    with col_debt:
+        فائدة_دين = st.slider(
+            "افتراض فائدة الاقتراض الداخلي / حوالات الخزينة سنوياً (%)",
+            min_value=2.0,
+            max_value=12.0,
+            value=6.0,
+            step=0.5,
+            help="افتراض تحليلي قابل للتعديل لقياس العبء السنوي لخدمة الدين الداخلي الجديد المموِّل للعجز.",
+        )
+        دين_res = تحليل_تمويل_العجز_والدين(p, سعر_متوسط, سعر_فائدة_سنوي=فائدة_دين / 100.0, سنوات=3)
+        df_debt_path = pd.DataFrame(دين_res["مسار_سنوي"])
+
+        if دين_res["العجز السنوي (مليار دينار)"] > 0:
+            dk1, dk2 = st.columns(2)
+            with dk1:
+                st.markdown(
+                    kpi_card(
+                        "الاقتراض الداخلي المطلوب سنوياً",
+                        fmt_trln_html(دين_res["الاقتراض الداخلي (مليار دينار)"]),
+                        f'مقابل {fmt_trln_html(دين_res["تمويل المركزي (مليار دينار)"])} من المركزي',
+                        "neg",
+                    ),
+                    unsafe_allow_html=True,
+                )
+            with dk2:
+                st.markdown(
+                    kpi_card(
+                        "خدمة الدين الداخلي الجديد (السنة 1)",
+                        fmt_trln_html(دين_res["عبء الفائدة السنوي الجديد (مليار دينار)"]),
+                        f'عند فائدة افتراضية {fmt_val_html(فائدة_دين, ",.1f", suffix="%")}',
+                        "neg",
+                    ),
+                    unsafe_allow_html=True,
+                )
+            fig_debt = go.Figure()
+            fig_debt.add_trace(go.Bar(
+                x=df_debt_path["السنة"],
+                y=df_debt_path["الدين الداخلي التراكمي المضاف (ترليون)"],
+                name="الدين الداخلي التراكمي المضاف",
+                marker_color=DANGER,
+            ))
+            fig_debt.add_trace(go.Scatter(
+                x=df_debt_path["السنة"],
+                y=df_debt_path["الاحتياطي المتوقع (ترليون)"],
+                name="الاحتياطي المتبقي",
+                mode="lines+markers",
+                line=dict(color=PRIMARY, width=3),
+            ))
+            fig_debt.update_layout(
+                title=f"مسار 3 سنوات عند استمرار سعر {سعر_متوسط:g} دولار (ترليون دينار)",
+                yaxis_title="ترليون دينار",
+            )
+            fig_debt.update_xaxes(type="category")
+            st.plotly_chart(style_fig(fig_debt, height=270), width='stretch', theme=None)
+        else:
+            dk1, dk2 = st.columns(2)
+            with dk1:
+                st.markdown(
+                    kpi_card(
+                        "الفائض الموجّه للاحتياطي",
+                        fmt_trln_html(دين_res["الفائض للاحتياطي (مليار دينار)"]),
+                        "تعزيز الغطاء الأجنبي للدينار",
+                        "pos",
+                    ),
+                    unsafe_allow_html=True,
+                )
+            with dk2:
+                st.markdown(
+                    kpi_card(
+                        "فائض متاح لسداد الديون / الصندوق",
+                        fmt_trln_html(دين_res["الفائض لسداد الديون/الصندوق (مليار دينار)"]),
+                        "فائض غير مخصّص للاحتياطي",
+                        "pos",
+                    ),
+                    unsafe_allow_html=True,
+                )
+            fig_debt = go.Figure()
+            fig_debt.add_trace(go.Bar(
+                x=df_debt_path["السنة"],
+                y=df_debt_path["فائض متاح للصندوق/السداد (ترليون)"],
+                name="فائض تراكمي متاح للسداد/الصندوق",
+                marker_color=ACCENT,
+            ))
+            fig_debt.add_trace(go.Scatter(
+                x=df_debt_path["السنة"],
+                y=df_debt_path["الاحتياطي المتوقع (ترليون)"],
+                name="الاحتياطي الأجنبي المتوقع",
+                mode="lines+markers",
+                line=dict(color=PRIMARY, width=3),
+            ))
+            fig_debt.update_layout(
+                title=f"مسار 3 سنوات لتراكم الاحتياطي والفوائض (عند {سعر_متوسط:g} دولار)",
+                yaxis_title="ترليون دينار",
+            )
+            fig_debt.update_xaxes(type="category")
+            st.plotly_chart(style_fig(fig_debt, height=270), width='stretch', theme=None)
+        st.caption("مسار استرشادي يفترض ثبات سعر النفط وحجم الإنفاق والسياسة النقدية خلال 3 سنوات؛ لأغراض اختبار الضغط المالي فقط.")
 
 # --- السيناريوهات والمخاطر ---------------------------------------------
 with tab_scenarios:
@@ -701,7 +1000,7 @@ with tab_scenarios:
             st.markdown(
                 kpi_card(
                     "أقصى عجز محتمل (VaR 95%)",
-                    f"{var_val:,.1f} ترليون",
+                    f'{fmt_val_html(var_val)} ترليون',
                     "أسوأ 5% من السيناريوهات",
                     "neg",
                 ),
@@ -709,11 +1008,13 @@ with tab_scenarios:
             )
         with mc_c4:
             median_val = mc_res["وسيط الرصيد المتوقع (ترليون)"]
+            p10_disp = mc_res["السيناريو المتشائم P10 (ترليون)"]
+            p90_disp = mc_res["السيناريو المتفائل P90 (ترليون)"]
             st.markdown(
                 kpi_card(
                     "وسيط الرصيد المتوقع (P50)",
-                    f"{median_val:+,.1f} ترليون",
-                    f"نطاق P10–P90: [{mc_res['السيناريو المتشائم P10 (ترليون)']:,.1f} إلى {mc_res['السيناريو المتفائل P90 (ترليون)']:,.1f}]",
+                    f'{fmt_val_html(median_val, "+,.1f")} ترليون',
+                    f'نطاق <bdi dir="ltr">P10–P90</bdi>: [{fmt_val_html(p10_disp)} إلى {fmt_val_html(p90_disp)}]',
                     "pos" if median_val >= 0 else "neg",
                 ),
                 unsafe_allow_html=True,
@@ -736,11 +1037,34 @@ with tab_scenarios:
             )
             p10_val = mc_res["السيناريو المتشائم P10 (ترليون)"]
             p90_val = mc_res["السيناريو المتفائل P90 (ترليون)"]
-            fig_hist.add_vline(x=0, line_dash="solid", line_color=INK, line_width=2, annotation_text="نقطة التعادل (0)", annotation_position="top left")
-            fig_hist.add_vline(x=median_val, line_dash="dash", line_color=ACCENT, line_width=2, annotation_text=f"الوسيط: {median_val:,.1f}", annotation_position="top right")
-            fig_hist.add_vline(x=p10_val, line_dash="dot", line_color=DANGER, line_width=1.5, annotation_text=f"P10: {p10_val:,.1f}", annotation_position="bottom left")
-            fig_hist.add_vline(x=p90_val, line_dash="dot", line_color="#2E86AB", line_width=1.5, annotation_text=f"P90: {p90_val:,.1f}", annotation_position="bottom right")
-            st.plotly_chart(style_fig(fig_hist, height=350), width='stretch')
+            fig_hist.add_vline(
+                x=0, line_dash="solid", line_color=INK, line_width=2,
+                annotation_text="التعادل (0)", annotation_position="top right",
+                annotation_bgcolor="rgba(255,255,255,0.92)", annotation_bordercolor=INK,
+                annotation_borderpad=3, annotation_font=dict(size=11, color=INK),
+            )
+            fig_hist.add_vline(
+                x=median_val, line_dash="dash", line_color=ACCENT, line_width=2,
+                annotation_text=f"الوسيط: {median_val:,.1f}", annotation_position="top left",
+                annotation_yshift=-26,
+                annotation_bgcolor="rgba(255,255,255,0.92)", annotation_bordercolor=ACCENT,
+                annotation_borderpad=3, annotation_font=dict(size=11, color="#7A5600"),
+            )
+            fig_hist.add_vline(
+                x=p10_val, line_dash="dot", line_color=DANGER, line_width=1.8,
+                annotation_text=f"P10: {p10_val:,.1f}", annotation_position="bottom left",
+                annotation_yshift=10,
+                annotation_bgcolor="rgba(255,255,255,0.94)", annotation_bordercolor=DANGER,
+                annotation_borderpad=3, annotation_font=dict(size=11, color=DANGER),
+            )
+            fig_hist.add_vline(
+                x=p90_val, line_dash="dot", line_color="#2E86AB", line_width=1.8,
+                annotation_text=f"P90: {p90_val:,.1f}", annotation_position="bottom right",
+                annotation_yshift=10,
+                annotation_bgcolor="rgba(255,255,255,0.94)", annotation_bordercolor="#2E86AB",
+                annotation_borderpad=3, annotation_font=dict(size=11, color="#1F6F8F"),
+            )
+            st.plotly_chart(style_fig(fig_hist, height=370, show_legend=False), width='stretch')
 
         with col_chart_oil:
             df_mc_oil = pd.DataFrame({"سعر_النفط": mc_res["عينة_الاسعار"]})
@@ -748,10 +1072,10 @@ with tab_scenarios:
                 df_mc_oil,
                 y="سعر_النفط",
                 title="نطاق تحركات أسعار النفط المحاكاة (دولار/برميل)",
-                labels={"سعر_النفط": "سعر خام برنت المحاكى ($)"},
+                labels={"سعر_النفط": "سعر خام برنت المحاكى (دولار)"},
                 color_discrete_sequence=[ACCENT],
             )
-            st.plotly_chart(style_fig(fig_oil_box, height=350), width='stretch')
+            st.plotly_chart(style_fig(fig_oil_box, height=370, show_legend=False), width='stretch')
 
         with st.expander("📊 جدول المؤشرات الإحصائية الكامل لمحاكاة مونت كارلو"):
             st.dataframe(
@@ -806,7 +1130,7 @@ with tab_scenarios:
             st.markdown(
                 kpi_card(
                     "فارق الرصيد المالي (ب − أ)",
-                    f"{فارق_الرصيد:+,.1f} ترليون",
+                    f'{fmt_val_html(فارق_الرصيد, "+,.1f")} ترليون',
                     "تحسن إيجابي" if فارق_الرصيد >= 0 else "تفاقم في العجز",
                     "pos" if فارق_الرصيد >= 0 else "neg",
                 ),
@@ -816,7 +1140,7 @@ with tab_scenarios:
             st.markdown(
                 kpi_card(
                     "فارق الاحتياطيات بعد السيناريو",
-                    f"{فارق_الاحتياطي:+,.1f} ترليون",
+                    f'{fmt_val_html(فارق_الاحتياطي, "+,.1f")} ترليون',
                     "تراكم إضافي" if فارق_الاحتياطي >= 0 else "انخفاض إضافي",
                     "pos" if فارق_الاحتياطي >= 0 else "neg",
                 ),
@@ -826,7 +1150,7 @@ with tab_scenarios:
             st.markdown(
                 kpi_card(
                     "فارق سعر تعادل الموازنة",
-                    f"{فارق_التعادل:+,.1f}$",
+                    fmt_val_html(فارق_التعادل, "+,.1f", suffix="$"),
                     "أسهل في التعادل" if فارق_التعادل <= 0 else "يتطلب سعراً أعلى للتعادل",
                     "pos" if فارق_التعادل <= 0 else "neg",
                 ),
@@ -835,7 +1159,7 @@ with tab_scenarios:
 
         # رسم بياني ثنائي للمقارنة
         f_comp = go.Figure()
-        فئات = ["الإيرادات النفطية", "إجمالي الإيرادات", "النفقات", "الرصيد المالي", "الاحتياطي بعد"]
+        فئات = ["الإيرادات النفطية", "إجمالي الإيرادات", "النفقات", "الرصيد المالي", "الاحتياطي بعد العجز/الفائض"]
         قيم_أ = [
             r_a["الإيرادات النفطية (مليار دينار)"] / 1000.0,
             r_a["إجمالي الإيرادات (مليار دينار)"] / 1000.0,
@@ -895,14 +1219,14 @@ with tab_monetary:
 
         k1, k2, k3 = st.columns(3)
         with k1:
-            st.markdown(kpi_card("الفجوة الحالية", f"{g['الفجوة (دينار)']:,.0f} دينار",
-                                 f"{g['نسبة الفجوة %']:,.1f}% فوق الرسمي", "neg"), unsafe_allow_html=True)
+            st.markdown(kpi_card("الفجوة الحالية", f'{fmt_val_html(g["الفجوة (دينار)"], ",.0f")} دينار',
+                                 f'{fmt_val_html(g["نسبة الفجوة %"], ",.1f", suffix="%")} فوق الرسمي', "neg"), unsafe_allow_html=True)
         with k2:
-            st.markdown(kpi_card("السعر الرسمي الجديد", f"{g['السعر الرسمي الجديد']:,.0f}",
-                                 f"بعد سدّ {g['نسبة السد %']:,.0f}% من الفجوة"), unsafe_allow_html=True)
+            st.markdown(kpi_card("السعر الرسمي الجديد", fmt_val_html(g["السعر الرسمي الجديد"], ",.0f"),
+                                 f'بعد سدّ {fmt_val_html(g["نسبة السد %"], ",.0f", suffix="%")} من الفجوة'), unsafe_allow_html=True)
         with k3:
             تح = g["تحسن الرصيد (مليار دينار)"]
-            st.markdown(kpi_card("تحسّن الرصيد", fmt_trln(تح),
+            st.markdown(kpi_card("تحسّن الرصيد", fmt_trln_html(تح, signed=True),
                                  "نتيجة التخفيض", "pos" if تح >= 0 else "neg"), unsafe_allow_html=True)
 
         # رسم: السعر الرسمي يتحرك نحو الموازي عبر نسب السد
@@ -911,19 +1235,40 @@ with tab_monetary:
         df_gap = pd.DataFrame(صفوف)
 
         fig = go.Figure()
-        fig.add_trace(go.Scatter(x=df_gap["نسبة السد %"], y=df_gap["تحسن الرصيد (مليار دينار)"] / 1000.0,
-                                 mode="lines+markers", name="تحسّن الرصيد", line=dict(color=PRIMARY, width=3)))
-        fig.add_trace(go.Scatter(x=df_gap["نسبة السد %"], y=df_gap["التضخم المستورد التقديري %"],
-                                 mode="lines+markers", name="التضخم المستورد %",
-                                 line=dict(color=DANGER, width=3, dash="dot"), yaxis="y2"))
+        fig.add_trace(go.Bar(
+            x=df_gap["نسبة السد %"],
+            y=df_gap["تحسن الرصيد (مليار دينار)"] / 1000.0,
+            name="تحسّن الرصيد (ترليون دينار)",
+            marker_color="rgba(14, 110, 92, 0.30)",
+            marker_line=dict(color=PRIMARY, width=1.2),
+        ))
+        fig.add_trace(go.Scatter(
+            x=df_gap["نسبة السد %"],
+            y=df_gap["التضخم المستورد التقديري %"],
+            mode="lines+markers",
+            name="التضخم المستورد %",
+            line=dict(color=DANGER, width=3, dash="dot"),
+            marker=dict(size=7, color=DANGER),
+            yaxis="y2",
+        ))
         fig.update_layout(
             title="مقايضة: تحسّن الرصيد مقابل التضخم المستورد عبر نسبة سدّ الفجوة",
             xaxis_title="نسبة سدّ الفجوة %",
             yaxis=dict(title="تحسّن الرصيد (ترليون دينار)"),
-            yaxis2=dict(title="التضخم المستورد %", overlaying="y", side="left", anchor="free",
-                        position=0.0, showgrid=False),
+            yaxis2=dict(title="التضخم المستورد %", overlaying="y", side="right", showgrid=False),
         )
-        st.plotly_chart(style_fig(fig, height=380), width='stretch')
+        fig = style_fig(fig, height=390)
+        fig.update_layout(
+            yaxis_title_font=dict(color=PRIMARY, size=12),
+            yaxis_tickfont=dict(color=PRIMARY, size=12),
+            yaxis_rangemode="tozero",
+            yaxis2_title_font=dict(color=DANGER, size=12),
+            yaxis2_tickfont=dict(color=DANGER, size=12),
+            yaxis2_ticksuffix="%",
+            yaxis2_tickformat=".1f",
+            yaxis2_rangemode="tozero",
+        )
+        st.plotly_chart(fig, width='stretch', theme=None)
 
     with sub_fx:
         st.subheader("💱 أثر رفع سعر الصرف الرسمي (تخفيض قيمة الدينار)")
@@ -932,29 +1277,33 @@ with tab_monetary:
         سعر_نفط_مرجعي = st.select_slider("اختر سعر النفط المرجعي", options=sorted(اسعار),
                                          value=سعر_متوسط)
         df_fx = جدول_حسب_سعر_الصرف(p, سعر_نفط_مرجعي)
+        fx_cats = [f"{v:,.0f}" for v in df_fx["سعر الصرف (دينار/دولار)"]]
 
         cc1, cc2 = st.columns(2)
         with cc1:
             fig = go.Figure()
             fig.add_trace(go.Bar(
-                x=df_fx["سعر الصرف (دينار/دولار)"].astype(str),
+                x=fx_cats,
                 y=df_fx["الرصيد (مليار دينار)"] / 1000.0,
+                name="الرصيد المالي",
                 marker_color=[PRIMARY if v >= 0 else DANGER for v in df_fx["الرصيد (مليار دينار)"]],
             ))
             fig.add_hline(y=0, line_dash="dash", line_color=MUTED)
-            fig.update_layout(title=f"الرصيد حسب سعر الصرف (سعر النفط {سعر_نفط_مرجعي} دولار)",
+            fig.update_layout(title=f"الرصيد المالي حسب سعر الصرف (نفط {سعر_نفط_مرجعي:g} دولار)",
                               xaxis_title="سعر الصرف (دينار/دولار)", yaxis_title="ترليون دينار")
-            st.plotly_chart(style_fig(fig, height=340), width='stretch')
+            fig.update_xaxes(type="category")
+            st.plotly_chart(style_fig(fig, height=350, show_legend=False), width='stretch')
 
         with cc2:
             fig = go.Figure()
             fig.add_trace(go.Scatter(
-                x=df_fx["سعر الصرف (دينار/دولار)"],
+                x=fx_cats,
                 y=df_fx["الإيرادات النفطية (مليار دينار)"] / 1000.0,
                 mode="lines+markers", line=dict(color=ACCENT, width=3), name="الإيرادات النفطية"))
             fig.update_layout(title="الإيرادات النفطية بالدينار حسب سعر الصرف",
                               xaxis_title="سعر الصرف (دينار/دولار)", yaxis_title="ترليون دينار")
-            st.plotly_chart(style_fig(fig, height=340), width='stretch')
+            fig.update_xaxes(type="category")
+            st.plotly_chart(style_fig(fig, height=350, show_legend=False), width='stretch')
 
         st.dataframe(
             df_fx[["سعر الصرف (دينار/دولار)", "الإيرادات النفطية (مليار دينار)",
@@ -971,24 +1320,29 @@ with tab_monetary:
             {**{"سعر الصرف": fx}, **تقدير_التضخم(p, p.سعر_الصرف_الرسمي, fx)}
             for fx in sorted(p.اسعار_الصرف_سيناريو)
         ])
+        infl_cats = [f"{v:,.0f}" for v in df_infl["سعر الصرف"]]
 
         cc1, cc2 = st.columns(2)
         with cc1:
             fig = go.Figure()
-            fig.add_trace(go.Bar(x=df_infl["سعر الصرف"].astype(str),
+            fig.add_trace(go.Bar(x=infl_cats,
                                  y=df_infl["التضخم المستورد التقديري %"],
+                                 name="التضخم المستورد %",
                                  marker_color=ACCENT))
             fig.update_layout(title="التضخم المستورد التقديري حسب سعر الصرف",
                               xaxis_title="سعر الصرف (دينار/دولار)", yaxis_title="%")
-            st.plotly_chart(style_fig(fig, height=340), width='stretch')
+            fig.update_xaxes(type="category")
+            st.plotly_chart(style_fig(fig, height=350, show_legend=False), width='stretch')
         with cc2:
             fig = go.Figure()
-            fig.add_trace(go.Bar(x=df_infl["سعر الصرف"].astype(str),
+            fig.add_trace(go.Bar(x=infl_cats,
                                  y=df_infl["زيادة فاتورة الاستيراد (مليار دينار)"] / 1000.0,
+                                 name="زيادة فاتورة الاستيراد",
                                  marker_color=DANGER))
             fig.update_layout(title="الزيادة في فاتورة الاستيراد",
                               xaxis_title="سعر الصرف (دينار/دولار)", yaxis_title="ترليون دينار")
-            st.plotly_chart(style_fig(fig, height=340), width='stretch')
+            fig.update_xaxes(type="category")
+            st.plotly_chart(style_fig(fig, height=350, show_legend=False), width='stretch')
 
         st.dataframe(
             df_infl[["سعر الصرف", "نسبة تغير الصرف %", "التضخم المستورد التقديري %",
@@ -1009,6 +1363,8 @@ with tab_policy:
     انفاق_كلي = p.اجمالي_النفقات_مليار if p.استخدام_الاجمالي else p.النفقات_الجارية_مليار
     نسبة_رواتب = (p.فاتورة_الرواتب_مليار / انفاق_كلي * 100.0) if انفاق_كلي else 0.0
     تغطية_m0 = (p.الاحتياطيات_الاجنبية_مليار / p.النقد_القاعدي_مليار * 100.0) if p.النقد_القاعدي_مليار else 0.0
+    هيكل_تقرير = تحليل_هيكل_الانفاق(p, سعر_متوسط)
+    دين_تقرير = تحليل_تمويل_العجز_والدين(p, سعر_متوسط)
 
     st.markdown(
         f"""
@@ -1016,16 +1372,18 @@ with tab_policy:
             <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #eef1f0; padding-bottom: 12px; margin-bottom: 16px; flex-wrap: wrap; gap: 10px;">
                 <h3 style="margin: 0; color: #0E6E5C; font-size: 19px;">📄 تقرير الاستدامة والسياسات: {p.اسم_السيناريو}</h3>
                 <span style="font-size: 13.5px; color: #435952; background: #eef2f1; padding: 4px 12px; border-radius: 6px;">
-                    سعر النفط المرجعي: <strong>{سعر_متوسط}$</strong> | السعر الرسمي: <strong>{p.سعر_الصرف_الرسمي:,.0f}</strong>
+                    سعر النفط المرجعي: <strong dir="ltr">{سعر_متوسط:g}$</strong> | السعر الرسمي: <strong dir="ltr">{p.سعر_الصرف_الرسمي:,.0f}</strong>
                 </span>
             </div>
             <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; font-size: 14px;">
-                <div>🔹 <strong>الرصيد المالي المقدر:</strong> <span style="color: {'#0E6E5C' if رصيد >= 0 else '#C2392F'}; font-weight: 700;">{fmt_trln(رصيد)}</span></div>
-                <div>🔹 <strong>سعر تعادل الموازنة:</strong> <strong>{ملخص['سعر نفط التعادل (دولار)']:,.1f}$</strong> للبرميل</div>
-                <div>🔹 <strong>سعر تعادل الرواتب:</strong> <strong>{ملخص['سعر تعادل الرواتب (دولار)']:,.1f}$</strong> للبرميل</div>
-                <div>🔹 <strong>فجوة السعر الموازي:</strong> <span style="color: #C2392F; font-weight: 700;">{نسبة_فجوة_صرف:,.1f}% ({الفجوة_صرف:,.0f} دينار)</span></div>
-                <div>🔹 <strong>تغطية النقد M0:</strong> <strong>{تغطية_m0:,.1f}%</strong> من القاعدة النقدية</div>
-                <div>🔹 <strong>حصّة الرواتب من الإنفاق:</strong> <strong>{نسبة_رواتب:,.1f}%</strong> ({fmt_trln(p.فاتورة_الرواتب_مليار)})</div>
+                <div>🔹 <strong>الرصيد المالي المقدر:</strong> <span style="color: {'#0E6E5C' if رصيد >= 0 else '#C2392F'}; font-weight: 700;">{fmt_trln_html(رصيد)}</span></div>
+                <div>🔹 <strong>سعر تعادل الموازنة:</strong> <strong dir="ltr">{ملخص['سعر نفط التعادل (دولار)']:,.1f}$</strong> للبرميل</div>
+                <div>🔹 <strong>سعر تعادل الرواتب:</strong> <strong dir="ltr">{ملخص['سعر تعادل الرواتب (دولار)']:,.1f}$</strong> للبرميل</div>
+                <div>🔹 <strong>فجوة السعر الموازي:</strong> <span style="color: #C2392F; font-weight: 700;"><span dir="ltr">{نسبة_فجوة_صرف:,.1f}%</span> (<span dir="ltr">{الفجوة_صرف:,.0f}</span> دينار)</span></div>
+                <div>🔹 <strong>غطاء النقد (<bdi dir="ltr">M0</bdi>) الأساسي:</strong> <strong dir="ltr">{تغطية_m0:,.1f}%</strong> من القاعدة النقدية</div>
+                <div>🔹 <strong>حصّة الرواتب من الإنفاق:</strong> <strong dir="ltr">{نسبة_رواتب:,.1f}%</strong> ({fmt_trln_html(p.فاتورة_الرواتب_مليار)})</div>
+                <div>🔹 <strong>حصّة الإنفاق الاستثماري:</strong> <strong dir="ltr">{هيكل_تقرير['حصة الاستثماري %']:,.1f}%</strong> ({fmt_trln_html(هيكل_تقرير['الإنفاق الاستثماري (مليار دينار)'])})</div>
+                <div>🔹 <strong>الاقتراض الداخلي المطلوب:</strong> <strong style="color: {'#C2392F' if دين_تقرير['الاقتراض الداخلي (مليار دينار)'] > 0 else '#0E6E5C'};">{fmt_trln_html(دين_تقرير['الاقتراض الداخلي (مليار دينار)'])}</strong></div>
             </div>
         </div>
         """,
@@ -1088,6 +1446,9 @@ with tab_policy:
 سعر تعادل فاتورة الرواتب: {ملخص['سعر تعادل الرواتب (دولار)']:,.1f}$
 فجوة سعر الصرف: {نسبة_فجوة_صرف:,.1f}% ({الفجوة_صرف:,.0f} دينار)
 نسبة تغطية النقد القاعدي M0: {تغطية_m0:,.1f}%
+حصة الإنفاق الاستثماري: {هيكل_تقرير['حصة الاستثماري %']:,.1f}% ({fmt_trln(هيكل_تقرير['الإنفاق الاستثماري (مليار دينار)'])})
+مؤشر الجمود المالي (الرواتب ÷ الإيرادات): {هيكل_تقرير['مؤشر الجمود المالي %']:,.1f}%
+الاقتراض الداخلي المطلوب سنوياً: {fmt_trln(دين_تقرير['الاقتراض الداخلي (مليار دينار)'])}
 
 التوصيات المقترحة:
 """
@@ -1124,15 +1485,17 @@ with tab_deep:
         fig_sens = px.imshow(
             mat,
             labels=dict(x="سعر النفط (دولار)", y="سعر الصرف (دينار/دولار)", color="ترليون دينار"),
-            x=[str(c) for c in mat.columns],
-            y=[str(i) for i in mat.index],
+            x=[f"{c:g}$" for c in mat.columns],
+            y=[f"{i:,.0f}" for i in mat.index],
             color_continuous_scale=[[0, DANGER], [0.5, "#f7f7f0"], [1, PRIMARY]],
             color_continuous_midpoint=0,
             text_auto=".1f",
             aspect="auto",
         )
         fig_sens.update_layout(title="مصفوفة حساسية الرصيد (نفط × صرف)")
-        st.plotly_chart(style_fig(fig_sens, height=440), width='stretch')
+        fig_sens.update_xaxes(type="category")
+        fig_sens.update_yaxes(type="category")
+        st.plotly_chart(style_fig(fig_sens, height=440, show_legend=False), width='stretch', theme=None)
 
     with sub_cbi:
         df_year = بيانات_المركزي.get("سنوي")
@@ -1172,17 +1535,21 @@ with tab_deep:
                     st.plotly_chart(style_fig(fig, height=340), width='stretch')
                 with r2:
                     fig = go.Figure()
-                    fig.add_trace(go.Bar(x=سنوات, y=صف("التضخم %"), marker_color="#2E86AB", name="التضخم"))
+                    fig.add_trace(go.Bar(x=سنوات, y=صف("التضخم %"), marker_color="#2E86AB", name="التضخم %"))
                     fig.add_trace(go.Scatter(x=سنوات, y=صف("سعر الصرف (دينار/دولار)"),
                                              mode="lines+markers", name="سعر الصرف", line=dict(color=DANGER, width=3),
                                              yaxis="y2"))
                     fig.update_layout(
                         title="التضخم وسعر الصرف الرسمي",
                         yaxis=dict(title="التضخم %"),
-                        yaxis2=dict(title="سعر الصرف", overlaying="y", side="left",
-                                    anchor="free", position=0.0, showgrid=False),
+                        yaxis2=dict(title="سعر الصرف (دينار/دولار)", overlaying="y", side="right", showgrid=False),
                     )
-                    st.plotly_chart(style_fig(fig, height=340), width='stretch')
+                    fig = style_fig(fig, height=350)
+                    fig.update_layout(
+                        yaxis2_title_font=dict(color=DANGER, size=12),
+                        yaxis2_tickfont=dict(color=DANGER, size=12),
+                    )
+                    st.plotly_chart(fig, width='stretch')
 
             # ---- المالية: الإيرادات/النفقات/العجز السنوي ----
             if df_fis is not None:
@@ -1204,44 +1571,70 @@ with tab_deep:
 
             # ---- التحقق: مقارنة النموذج بالواقع ----
             st.subheader("🔎 التحقق: النموذج مقابل الواقع")
+            # مراجع تاريخية استرشادية قابلة للتعديل (متوسط خام برنت السنوي وفق EIA وتقدير الصادرات السنوية)
+            مراجع_تحقق_تاريخية = {
+                "2024": {"سعر": 80.52, "صادرات": 3.35, "مصدر": "متوسط برنت السنوي (EIA: 80.52 دولار) وصادرات سنوية تقديرية 3.35 م ب/ي"},
+                "2025": {"سعر": 69.14, "صادرات": 3.40, "مصدر": "متوسط برنت السنوي (EIA: 69.14 دولار) وصادرات سنوية تقديرية 3.40 م ب/ي"},
+            }
             if df_fis is not None and not df_fis[df_fis["الشهر"] == 12].empty:
                 سنوات_متاحة = [str(int(y)) for y in df_fis[df_fis["الشهر"] == 12]["السنة"]]
-                ساق = st.columns([1, 1])
+                ساق = st.columns([1, 1, 1])
                 with ساق[0]:
                     سنة_تحقق = st.selectbox("سنة التحقق", سنوات_متاحة, index=len(سنوات_متاحة) - 1)
+                مرجع_سنة = مراجع_تحقق_تاريخية.get(سنة_تحقق, {})
                 صف_سنة = df_fis[(df_fis["السنة"] == int(سنة_تحقق)) & (df_fis["الشهر"] == 12)].iloc[0]
                 ايراد_فعلي = float(صف_سنة["الإيرادات السنوية (مليار دينار)"])
                 نفقات_فعلية = float(صف_سنة["النفقات السنوية (مليار دينار)"])
                 رصيد_فعلي = float(صف_سنة["الرصيد السنوي (مليار دينار)"])
 
                 صرف_سنة = قيمة_سنوية(بيانات_المركزي, "سعر الصرف (دينار/دولار)", سنة_تحقق, p.سعر_الصرف_الرسمي)
-                براميل_سنوياً = صافي_براميل_التصدير(p) * 1_000_000 * 365
+                with ساق[1]:
+                    صادرات_تحقق = st.number_input(
+                        "صادرات سنة التحقق (مليون ب/ي)",
+                        min_value=0.1,
+                        value=float(مرجع_سنة.get("صادرات", صافي_براميل_التصدير(p) or 3.3)),
+                        step=0.05,
+                        key=f"verify_exports_{سنة_تحقق}",
+                        help="متوسط التصدير السنوي لتلك السنة تحديداً (تجنباً لخلط صادرات شهر جزئي مع إيرادات سنة كاملة).",
+                    )
+                with ساق[2]:
+                    سعر_فعلي = st.number_input(
+                        "سعر النفط المرجعي لتلك السنة ($)",
+                        min_value=0.0,
+                        value=float(مرجع_سنة.get("سعر", 0.0)),
+                        step=0.5,
+                        key=f"verify_price_{سنة_تحقق}",
+                        help="متوسط سعر النفط المرجعي لتلك السنة للمقارنة مع السعر الضمني المشتق من النموذج (قابل للتعديل).",
+                    )
+
+                براميل_سنوياً = صادرات_تحقق * 1_000_000 * 365
                 نفط_ضمني = ايراد_فعلي - غير_نفطي
                 سعر_ضمني = (نفط_ضمني * 1e9) / (براميل_سنوياً * صرف_سنة) if براميل_سنوياً and صرف_سنة else None
+                فرق = (سعر_ضمني - سعر_فعلي) if (سعر_ضمني is not None and سعر_فعلي > 0) else None
 
-                with ساق[1]:
-                    st.caption(f"بافتراض إيراد غير نفطي = {غير_نفطي:,.0f} مليار دينار "
-                               f"وسعر صرف {صرف_سنة:,.0f} وصادرات {صافي_براميل_التصدير(p):.2f} مليون ب/ي.")
+                ملاحظة_مرجع = f" · المرجع الافتراضي: {مرجع_سنة['مصدر']}." if مرجع_سنة else ""
+                st.caption(
+                    f"بافتراض إيراد غير نفطي = {غير_نفطي:,.0f} مليار دينار، "
+                    f"وسعر صرف سنة {سنة_تحقق} = {صرف_سنة:,.0f} دينار/دولار، وصادرات {صادرات_تحقق:.2f} مليون ب/ي{ملاحظة_مرجع}"
+                )
 
                 v1, v2, v3 = st.columns(3)
                 with v1:
-                    st.markdown(kpi_card("العجز الفعلي", fmt_trln(رصيد_فعلي),
-                                         f"إيراد {ايراد_فعلي/1000:,.1f} − نفقات {نفقات_فعلية/1000:,.1f}",
+                    عنوان_فعلي = "الفائض الفعلي" if رصيد_فعلي >= 0 else "العجز الفعلي"
+                    st.markdown(kpi_card(عنوان_فعلي, fmt_trln_html(رصيد_فعلي),
+                                         f'إيراد <span dir="ltr">{ايراد_فعلي/1000:,.1f}</span> − نفقات <span dir="ltr">{نفقات_فعلية/1000:,.1f}</span>',
                                          "neg" if رصيد_فعلي < 0 else "pos"), unsafe_allow_html=True)
                 with v2:
-                    st.markdown(kpi_card("سعر النفط الضمني", f"{سعر_ضمني:,.1f}$" if سعر_ضمني else "—",
-                                         "السعر الذي يفسّر الإيراد الفعلي"), unsafe_allow_html=True)
+                    st.markdown(kpi_card("سعر النفط الضمني", fmt_val_html(سعر_ضمني, ",.1f", suffix="$") if سعر_ضمني else "—",
+                                         "السعر الذي يفسّر الإيراد الفعلي وفق معادلة النموذج"), unsafe_allow_html=True)
                 with v3:
-                    سعر_فعلي = st.number_input("سعر النفط الفعلي المعروف (للمقارنة)", value=0.0, step=1.0,
-                                               help="أدخل متوسط سعر تصدير النفط الفعلي لتلك السنة للمقارنة.")
-                    فرق = (سعر_ضمني - سعر_فعلي) if (سعر_ضمني and سعر_فعلي) else None
-                    st.markdown(kpi_card("الفرق عن الفعلي",
-                                         (f"{فرق:+,.1f}$" if فرق is not None else "—"),
-                                         "كلما اقترب من الصفر، كان النموذج أدق",
+                    st.markdown(kpi_card("الفرق عن السعر المرجعي",
+                                         (fmt_val_html(فرق, "+,.1f", suffix="$") if فرق is not None else "—"),
+                                         "تطابق عالٍ جداً مع الواقع" if (فرق is not None and abs(فرق) < 3) else "كلما اقترب من الصفر، كان النموذج أدق",
                                          "pos" if (فرق is not None and abs(فرق) < 5) else ""),
                                 unsafe_allow_html=True)
                 st.caption("فكرة التحقق: نشتقّ من الإيراد الفعلي «سعر النفط الضمني» وفق معادلة النموذج، "
-                           "ثم نقارنه بمتوسط السعر الفعلي. التقارب يؤكد سلامة منطق الإيراد النفطي.")
+                           "ثم نقارنه بمتوسط السعر المرجعي لتلك السنة. التقارب يؤكد سلامة منطق الإيراد النفطي.")
 
             # جدول المؤشرات الخام
             if df_year is not None:
@@ -1254,11 +1647,18 @@ with tab_deep:
         mat = مصفوفة_الحساسية(p)
 
         st.subheader("🗂️ الجداول الكاملة وتصدير البيانات")
-        st.dataframe(df_oil.style.format("{:,.0f}", subset=[c for c in df_oil.columns if "سعر" not in c]),
-                     width='stretch')
+        fmt_oil_cols = {
+            c: ("{:,.0f}" if "سعر الصرف" in c else "{:,.1f}" if "سعر النفط" in c else "{:,.0f}")
+            for c in df_oil.select_dtypes(include="number").columns
+        }
+        st.dataframe(df_oil.style.format(fmt_oil_cols), width='stretch')
 
         st.subheader("الملخص الفني للسيناريو")
-        st.json(ملخص)
+        ملخص_عرض = {
+            k: (round(v, 2) if isinstance(v, float) else v)
+            for k, v in ملخص.items()
+        }
+        st.json(ملخص_عرض)
 
         # تصدير Excel في الذاكرة
         buffer = io.BytesIO()
